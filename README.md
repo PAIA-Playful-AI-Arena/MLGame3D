@@ -214,6 +214,12 @@ class MLPlay:
             return (continuous, discrete)
 ```
 
+For every episode, the framework calls these methods in the following order:
+
+1. `update(observations, done=False, info)` once per decision step. The action it returns is sent to the game.
+2. `update(observations, done=True, info)` once when the episode ends, with the terminal observations. This is where the outcome of the last action can be seen, for example to compute the final reward. The episode is already over, so the action returned by this call is ignored.
+3. `reset()` before the next episode starts.
+
 ### Loading External MLPlay Files
 
 You can create custom MLPlay classes in separate Python files and load them at runtime using the command-line interface. The framework will automatically find and instantiate the `MLPlay` class in the file.

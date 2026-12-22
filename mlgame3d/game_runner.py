@@ -5,8 +5,8 @@ This module provides a class for running games with MLPlay instances in Unity en
 """
 
 import numpy as np
-from typing import Dict, Any, List
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from typing import Dict, Any, List, Tuple
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 
 from mlgame3d.game_env import GameEnvironment
 from mlgame3d.mlplay import get_default_action
@@ -104,6 +104,12 @@ class GameRunner:
 
                 print(f"Episode {episode+1} finished: steps={episode_step}")
 
+                # Show every MLPlay how the episode ended before resetting it. The loop
+                # above only calls update() while the episode is running, so without
+                # this the terminal observations and done=True would never reach it.
+                recorder.step = episode_step
+                self._notify_mlplays_done(observations, info)
+
                 for mlplay in self.mlplays:
                     if hasattr(mlplay, 'reset') and callable(getattr(mlplay, 'reset')):
                         try:
@@ -119,21 +125,22 @@ class GameRunner:
 
         return
     
-    def _update_mlplays_async(self, 
-                            observations: List[Dict[str, np.ndarray]],
-                            done: bool,
-                            info: Dict[str, Any]) -> List[np.ndarray]:
+    def _submit_updates(self,
+                        observations: Dict[str, Dict[str, np.ndarray]],
+                        done: bool,
+                        info: Dict[str, Any],
+                        skip_empty: bool = False) -> List[Tuple[Future, int]]:
         """
-        Update all MLPlay instances asynchronously and get their actions.
-        
+        Call update() on every MLPlay instance in the thread pool.
+
         Args:
-            observations: A list of observations for each MLPlay instance
-            rewards: A list of rewards for each MLPlay instance
+            observations: Observations of each behavior, keyed by behavior name
             done: Whether the episode is done
             info: Additional information
-            
+            skip_empty: Skip the MLPlay instances whose behavior has no observation
+
         Returns:
-            A list of actions from each MLPlay instance
+            A list of (future, MLPlay index) pairs, one for each update() call made
         """
         # Create a future for each MLPlay instance
         futures = []
@@ -149,7 +156,10 @@ class GameRunner:
                 if behavior_name not in observations:
                     recorder.warning(f"Behavior name {behavior_name} not found in observations. Skipping.")
                     continue
-                
+
+                if skip_empty and not observations[behavior_name]:
+                    continue
+
                 # Get keyboard state if available
                 keyboard = set()
                 if hasattr(self.env, 'keyboard_state_channel'):
@@ -183,7 +193,27 @@ class GameRunner:
                 futures.append((future, i))
             else:
                 recorder.warning(f"MLPlay instance {i+1} does not have an update method.")
-        
+
+        return futures
+
+    def _update_mlplays_async(self,
+                            observations: List[Dict[str, np.ndarray]],
+                            done: bool,
+                            info: Dict[str, Any]) -> List[np.ndarray]:
+        """
+        Update all MLPlay instances asynchronously and get their actions.
+
+        Args:
+            observations: A list of observations for each MLPlay instance
+            rewards: A list of rewards for each MLPlay instance
+            done: Whether the episode is done
+            info: Additional information
+
+        Returns:
+            A list of actions from each MLPlay instance
+        """
+        futures = self._submit_updates(observations, done, info)
+
         # Wait for all futures to complete with timeout
         actions = {}  # Initialize with None
         for future, i in futures:
@@ -212,3 +242,27 @@ class GameRunner:
                 actions[behavior_name] = [get_default_action(self.env.get_action_space_info(behavior_name))]
 
         return actions
+
+    def _notify_mlplays_done(self,
+                             observations: Dict[str, Dict[str, np.ndarray]],
+                             info: Dict[str, Any]) -> None:
+        """
+        Call update() one last time with the terminal observations and done=True.
+
+        The episode is over, so the actions returned by this call are discarded. It is
+        what lets an MLPlay instance see the outcome of its last action (for example to
+        compute the final reward) before reset() is called.
+
+        Args:
+            observations: The terminal observations of each behavior, keyed by behavior name
+            info: Additional information about the terminal step
+        """
+        for future, i in self._submit_updates(observations, True, info, skip_empty=True):
+            try:
+                future.result(timeout=self.mlplay_timeout)
+            except TimeoutError:
+                recorder.warning(f"MLPlay {self.mlplay_names[i]} timed out after {self.mlplay_timeout:.3f}s on the final update of the episode.")
+                # Cancel the future to prevent it from continuing to run in the background
+                future.cancel()
+            except Exception as e:
+                recorder.exception(ErrorEnum.AI_EXEC_ERROR, f"Error updating MLPlay {self.mlplay_names[i]} at the end of the episode: {e}")
